@@ -96,6 +96,10 @@
     cursor:pointer; -webkit-tap-highlight-color:transparent; transition:background .15s, color .15s, border-color .15s; }
   .chip:hover{ border-color:var(--verde); }
   .chip.activo{ background:var(--verde); border-color:var(--verde); color:#fff; font-weight:600; }
+  .chip.ultimas{ border-color:#B26A00; line-height:1.1; }
+  .chip.ultimas small{ display:block; font-size:10px; font-weight:700; color:#B26A00; letter-spacing:.02em; }
+  .chip.ultimas.activo small{ color:#FCEFD9; }
+  #personas option:disabled{ color:#bbb; }
   .grupo{ margin:0 0 8px; font-size:15px; color:var(--suave); }
   .grupo:not(:first-child){ margin-top:18px; }
   .turno-msg{ margin:0; padding:14px 16px; border-radius:14px; background:var(--caja); color:var(--suave); font-size:15px; line-height:1.5; }
@@ -643,18 +647,39 @@
     const diaSemana = fechaSeleccionada.getDay();
 
     try {
-      const [turnosData, cierresData] = await Promise.all([
+      const [turnosData, cierresData, dispo] = await Promise.all([
         supaGet('turnos?activo=eq.true&select=id,nombre,dias,hora_inicio,hora_fin'),
-        supaGet(`cierres?fecha=eq.${fechaISO}&select=hora`)
+        supaGet(`cierres?fecha=eq.${fechaISO}&select=hora`),
+        pedirDisponibilidad(fechaISO)
       ]);
+      // Si el usuario ya eligió otro día mientras cargaba, no pisar
+      if (toISO(fechaSeleccionada) !== fechaISO) return;
 
       const horasCerradas = cierresData.map(c => c.hora);
 
-      const turnosAbiertos = turnosData.filter(t => {
+      let turnosAbiertos = turnosData.filter(t => {
         const enDias = String(t.dias).split(',').map(d => d.trim()).includes(String(diaSemana));
         const noCerrado = !horasCerradas.includes(t.hora_inicio);
         return enDias && noCerrado;
-      }).sort((a, b) => a.hora_inicio.localeCompare(b.hora_inicio));
+      });
+      // Turnos web (08/12/2026): horas extra de ese día y mesas libres de cada turno.
+      // Si no se pudo saber (dispo null), se ofrece todo como antes.
+      if (dispo) {
+        (dispo.extras || []).forEach(h => {
+          if (!turnosAbiertos.some(t => t.hora_inicio === h) && !horasCerradas.includes(h))
+          {
+            const [hh, mm] = h.split(':').map(Number), f = (hh * 60 + mm + 90) % 1440;
+            turnosAbiertos.push({ id: 'extra-' + h, nombre: 'Extra ' + h, hora_inicio: h, hora_fin: pad(Math.floor(f / 60)) + ':' + pad(f % 60) });
+          }
+        });
+        turnosAbiertos = turnosAbiertos.filter(t => {
+          const d = dispo.turnos && dispo.turnos[turnoDeHora(t.hora_inicio)];
+          if (!d) return true;
+          t.maxPax = d.maxPax; t.ultimas = d.ultimas;
+          return d.ofrece > 0;
+        });
+      }
+      turnosAbiertos.sort((a, b) => a.hora_inicio.localeCompare(b.hora_inicio));
 
       if (!turnosAbiertos.length) {
         turnoEl.innerHTML = '<option value="">CONTACTA TELEFÓNICAMENTE PARA RESERVAR. 91 50 60 647</option>';
@@ -680,14 +705,48 @@
       }
 
       turnoEl.innerHTML = '<option value="">Elegir…</option>' + turnosCache.map(t =>
-        `<option value="${t.id}">${t.hora_inicio} hs</option>`
+        `<option value="${t.id}"${t.ultimas ? ' data-ultimas="1"' : ''}>${t.hora_inicio} hs</option>`
       ).join('');
+      limitarPersonas();
       turnoEl.disabled = false;
       turnoEl.classList.remove('turno-cerrado');
     } catch (err) {
       turnoEl.innerHTML = '<option value="">Error al cargar turnos</option>';
     }
   }
+
+  // ── Turnos web (08/12/2026): mesas libres de cada turno, según el programa de reservas ──
+  // Mismos turnos que el programa: 1º 13:30–14:30, 2º hasta las 19:59, noche el resto
+  function turnoDeHora(hora) {
+    const [h, m] = String(hora).split(':').map(Number);
+    const mins = h * 60 + m;
+    if (mins >= 13*60+30 && mins <= 14*60+30) return 't1';
+    if (mins > 14*60+30 && mins < 20*60) return 't2';
+    return 'noche';
+  }
+  async function pedirDisponibilidad(fechaISO) {
+    try {
+      const control = new AbortController();
+      const corte = setTimeout(() => control.abort(), 8000);
+      const res = await fetch(`${SCRIPT_URL}?disponibilidad=${fechaISO}&_=${Date.now()}`, { cache: 'no-store', signal: control.signal });
+      clearTimeout(corte);
+      const d = await res.json();
+      return d && d.ok && d.turnos ? d : null;
+    } catch (err) { return null; }
+  }
+  const notaPersonas = personasEl.parentElement.querySelector('.nota');
+  const notaPersonasOriginal = notaPersonas ? notaPersonas.innerHTML : '';
+  // Con pocas mesas libres, solo se puede elegir hasta las personas que caben
+  function limitarPersonas() {
+    const t = turnosCache.find(t => String(t.id) === turnoEl.value);
+    const max = t && t.maxPax ? t.maxPax : 9;
+    [...personasEl.options].forEach(o => { if (o.value) o.disabled = Number(o.value) > max; });
+    if (personasEl.value && Number(personasEl.value) > max) personasEl.value = '';
+    if (notaPersonas) notaPersonas.innerHTML = max < 9
+      ? `A esta hora quedan pocas mesas: hasta ${max} personas. Para más, escríbenos por WhatsApp o llámanos al 611 12 17 71.`
+      : notaPersonasOriginal;
+  }
+  turnoEl.addEventListener('change', limitarPersonas);
 
   turnoEl.addEventListener('change', actualizarResumen);
   ['nombre','email','telefono','prefijo','personas','comentarios'].forEach(id => {
@@ -849,15 +908,16 @@
     const grupos = [['Comida', []], ['Cena', []]];
     opciones.forEach(o => {
       const hora = o.textContent.replace(' hs', '').trim();
-      grupos[parseInt(hora, 10) < 20 ? 0 : 1][1].push([o.value, hora]);
+      grupos[parseInt(hora, 10) < 20 ? 0 : 1][1].push([o.value, hora, o.dataset.ultimas === '1']);
     });
     grupos.forEach(([nombre, lista]) => {
       if (!lista.length) return;
       const t = document.createElement('p'); t.className = 'grupo'; t.textContent = nombre; cajaTurno.appendChild(t);
       const fila = document.createElement('div'); fila.className = 'chips';
-      lista.forEach(([valor, hora]) => {
+      lista.forEach(([valor, hora, ultimas]) => {
         const b = document.createElement('button');
-        b.type = 'button'; b.className = 'chip' + (turnoSel.value === valor ? ' activo' : ''); b.textContent = hora;
+        b.type = 'button'; b.className = 'chip' + (turnoSel.value === valor ? ' activo' : '') + (ultimas ? ' ultimas' : ''); b.textContent = hora;
+        if (ultimas) { const s = document.createElement('small'); s.textContent = 'últimas mesas'; b.appendChild(s); }
         b.addEventListener('click', () => { turnoSel.value = valor; turnoSel.dispatchEvent(new Event('change')); pintarTurnos(); });
         fila.appendChild(b);
       });
